@@ -48,6 +48,7 @@ final class DesktopIconSession {
     }
 
     private void restoreDesktop() throws IOException {
+        journal.restorePending(record -> "hiddenIcon".equals(record.getString("kind")) && icons.restoreHidden(record));
         journal.restorePending(record -> "icon".equals(record.getString("kind")) && icons.restore(record));
         // Explorer needs manual placement while the original icon positions are restored.
         journal.restorePending(record -> WindowsDesktopIcons.AUTO_ARRANGE.equals(record.getString("kind"))

@@ -34,6 +34,7 @@ final class WindowsDesktopIcons {
     private static final IID TOP_LEVEL_BROWSER = new IID("{4C96BE40-915C-11CF-99D3-00AA004AE837}");
     private static final IID IID_SHELL_BROWSER = new IID("{000214E2-0000-0000-C000-000000000046}");
     private static final IID IID_FOLDER_VIEW = new IID("{CDE725B0-CCC9-4519-917E-325D72FAB4CE}");
+    private static final IID IID_SHELL_FOLDER_VIEW = new IID("{37A378C0-F82D-11CE-AE65-08002B2E1262}");
     private static final IID IID_FOLDER_VIEW_2 = new IID("{1AF3A467-214F-4298-908E-06B03E0B39F9}");
     private static final int FWF_AUTOARRANGE = 1;
     private static final int SWC_DESKTOP = 8;
@@ -78,20 +79,22 @@ final class WindowsDesktopIcons {
                 }
             }
             if (closest == null) return null;
-            int autoArrange = view.autoArrangeState();
-            if (!view.enableManualPlacement(journal)) return null;
-            if (autoArrange == 0) {
-                // Explorer can normalize icon coordinates when switching layouts.
-                String targetId = closest.id;
-                icons = view.icons();
-                closest = icons.stream().filter(icon -> targetId.equals(icon.id)).findFirst().orElse(null);
-                if (closest == null) return null;
-            }
-            Point destination = vacantPosition(closest, icons, spacing, client);
-            if (destination == null || !view.position(closest, destination, journal)) return null;
+            if (!view.hide(closest, journal)) return null;
             return new Point(origin.x + closest.position.x + spacing.x / 2,
                 origin.y + closest.position.y + spacing.y / 3);
         }
+    }
+
+    boolean restoreHidden(JSONObject record) {
+        String id = record.getJSONObject("identity").getString("pidl");
+        if (id == null) return false;
+        try (FolderView view = FolderView.open()) {
+            if (view == null) return false;
+            for (Icon icon : view.icons()) if (id.equals(icon.id)) return true;
+            byte[] bytes = Base64.getDecoder().decode(id);
+            return view.changeVisibility(bytes, true) &&
+                view.icons().stream().anyMatch(icon -> id.equals(icon.id));
+        } catch (IllegalArgumentException e) { return false; }
     }
 
     boolean restoreAutoArrange(JSONObject record) {
@@ -291,6 +294,30 @@ final class WindowsDesktopIcons {
                 }
             }
             return icons;
+        }
+
+        boolean hide(Icon icon, RestoreJournal journal) throws IOException {
+            for (JSONObject record : journal.pending()) {
+                if ("hiddenIcon".equals(record.getString("kind")) &&
+                    icon.id.equals(record.getJSONObject("identity").getString("pidl"))) return false;
+            }
+            JSONObject identity = new JSONObject();
+            identity.put("pidl", icon.id);
+            String id = journal.record("hiddenIcon", identity, icon.position.x, icon.position.y);
+            boolean removed = changeVisibility(icon.pidl, false);
+            boolean present = icons().stream().anyMatch(item -> icon.id.equals(item.id));
+            if (present) { journal.discard(id); return false; }
+            return removed;
+        }
+
+        private boolean changeVisibility(byte[] bytes, boolean show) {
+            PointerByReference result = new PointerByReference();
+            if (folder.QueryInterface(new REFIID(IID_SHELL_FOLDER_VIEW), result).intValue() != 0) return false;
+            try (ComObject view = new ComObject(result.getValue()); Memory pidl = new Memory(bytes.length)) {
+                pidl.write(0, bytes, 0, bytes.length);
+                // This legacy Explorer interface is optional; unsupported systems keep the icon unchanged.
+                return view.call(show ? 8 : 10, pidl, new IntByReference()) >= 0;
+            }
         }
 
         boolean position(Icon icon, Point destination, RestoreJournal journal) throws IOException {

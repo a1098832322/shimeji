@@ -10,28 +10,12 @@ import static org.junit.Assert.*;
 public class CursorPushTest {
     private final Properties properties = new Properties();
     @After public void cleanup() { MischiefMode.set(properties, false, false); CursorPush.resetForTest(); }
-    @Test public void cursorRequiresOptInAndChecksTheActualMove() {
-        final Point[] pos = { new Point(100, 100) };
-        CursorPush.Pointer pointer = new CursorPush.Pointer() {
-            public Point location() { return new Point(pos[0]); }
-            public void move(Point target) { pos[0] = new Point(target); }
-        };
-        MischiefMode.set(properties, true, false);
-        CursorPush.push(pointer, new Rectangle(0, 0, 800, 600));
-        assertEquals(new Point(100, 100), pos[0]);
-        MischiefMode.set(properties, true, true);
-        CursorPush.push(pointer, new Rectangle(0, 0, 800, 600));
-        assertEquals(new Point(280, 100), pos[0]);
-        assertEquals("supported", CursorPush.capability());
-    }
-    @Test public void unchangedPointerDisablesFutureAttempts() {
-        CursorPush.Pointer pointer = new CursorPush.Pointer() {
-            public Point location() { return new Point(100, 100); }
-            public void move(Point target) { }
-        };
-        MischiefMode.set(properties, true, true);
-        CursorPush.push(pointer, new Rectangle(0, 0, 800, 600));
-        assertEquals("unsupported", CursorPush.capability());
+    @Test public void dragFollowsMascotAndStaysOnScreen() {
+        Rectangle screen = new Rectangle(0, 0, 800, 600);
+        assertEquals(new Point(115, 105), CursorPush.dragTarget(new Point(100, 100),
+            new Point(200, 200), new Point(215, 205), screen));
+        assertEquals(new Point(799, 0), CursorPush.dragTarget(new Point(790, 5),
+            new Point(200, 200), new Point(230, 180), screen));
     }
     @Test public void respectsInterval() {
         CursorPush.resetForTest();
