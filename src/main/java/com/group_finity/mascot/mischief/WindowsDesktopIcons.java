@@ -56,6 +56,14 @@ final class WindowsDesktopIcons {
         HWND WindowFromPoint(POINT.ByValue point);
     }
 
+    boolean supportsViewRemoval() {
+        try (FolderView view = FolderView.open()) {
+            return view != null && view.supportsViewRemoval();
+        } catch (RuntimeException | LinkageError e) {
+            return false;
+        }
+    }
+
     Point move(Point anchor, RestoreJournal journal) throws IOException {
         try (FolderView view = FolderView.open()) {
             if (view == null || !User32.INSTANCE.IsWindowVisible(view.list)) return null;
@@ -317,6 +325,14 @@ final class WindowsDesktopIcons {
                 pidl.write(0, bytes, 0, bytes.length);
                 // This legacy Explorer interface is optional; unsupported systems keep the icon unchanged.
                 return view.call(show ? 8 : 10, pidl, new IntByReference()) >= 0;
+            }
+        }
+
+        private boolean supportsViewRemoval() {
+            PointerByReference result = new PointerByReference();
+            if (folder.QueryInterface(new REFIID(IID_SHELL_FOLDER_VIEW), result).intValue() != 0) return false;
+            try (ComObject view = new ComObject(result.getValue())) {
+                return true;
             }
         }
 

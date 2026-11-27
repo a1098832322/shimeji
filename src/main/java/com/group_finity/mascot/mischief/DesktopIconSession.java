@@ -21,6 +21,10 @@ final class DesktopIconSession {
         lockPath = path.toAbsolutePath().resolveSibling(path.getFileName() + ".lock");
     }
 
+    boolean supported() {
+        return icons.supportsViewRemoval();
+    }
+
     Point move(Point anchor) throws IOException {
         boolean starting = ownership == null;
         if (!acquire()) return null;

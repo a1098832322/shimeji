@@ -72,6 +72,9 @@ public final class RecoverableWindowMoves {
         catch (Exception | LinkageError e) { LOG.warn("可恢复桌面移动不可用", e); }
     }
     public static synchronized boolean supported() { return instance != null; }
+    public static synchronized boolean iconViewSupported() {
+        return instance != null && instance.icons != null && instance.icons.supported();
+    }
     public static synchronized void setEnabled(boolean enabled) {
         if (instance == null) return;
         instance.setActive(enabled);
