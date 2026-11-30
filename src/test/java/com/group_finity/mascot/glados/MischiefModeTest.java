@@ -20,7 +20,8 @@ public class MischiefModeTest {
         assertEquals("true", properties.getProperty("Breeding"));
         assertEquals("false", properties.getProperty("Throwing"));
         assertEquals("unsupported", MischiefMode.status().getString("throwWindow"));
-        assertEquals("visual", MischiefMode.status().getString("eatIcon"));
+        String expectedEatIcon = java.awt.GraphicsEnvironment.isHeadless() ? "unsupported" : "visual";
+        assertEquals(expectedEatIcon, MischiefMode.status().getString("eatIcon"));
         MischiefMode.set(properties, false, false);
         assertEquals("false", properties.getProperty("Breeding"));
         assertEquals("true", properties.getProperty("Throwing"));

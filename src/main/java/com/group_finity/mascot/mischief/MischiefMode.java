@@ -1,5 +1,6 @@
 package com.group_finity.mascot.mischief;
 
+import java.awt.GraphicsEnvironment;
 import java.util.Map;
 import java.util.Properties;
 import com.alibaba.fastjson.JSONObject;
@@ -49,9 +50,15 @@ public final class MischiefMode {
         JSONObject result = new JSONObject();
         result.put("enabled", enabled);
         result.put("throwWindow", RecoverableWindowMoves.supported() ? "supported" : "unsupported");
-        result.put("eatIcon", RecoverableWindowMoves.iconViewSupported() ? "real" : "visual");
+        result.put("eatIcon", eatIconCapability());
         result.put("pushCursor", CursorPush.capability());
         result.put("pushCursorEnabled", pushCursor);
         return result;
+    }
+
+    /** Three-state report: a headless process cannot present even the visual snack. */
+    private static String eatIconCapability() {
+        if (GraphicsEnvironment.isHeadless()) return "unsupported";
+        return RecoverableWindowMoves.iconViewSupported() ? "real" : "visual";
     }
 }

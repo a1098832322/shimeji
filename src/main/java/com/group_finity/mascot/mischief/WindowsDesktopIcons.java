@@ -4,6 +4,7 @@ import com.alibaba.fastjson.JSONObject;
 import com.sun.jna.Memory;
 import com.sun.jna.Native;
 import com.sun.jna.Pointer;
+import com.sun.jna.platform.win32.BaseTSD.SIZE_T;
 import com.sun.jna.platform.win32.COM.Unknown;
 import com.sun.jna.platform.win32.Guid.CLSID;
 import com.sun.jna.platform.win32.Guid.IID;
@@ -12,20 +13,25 @@ import com.sun.jna.platform.win32.Ole32;
 import com.sun.jna.platform.win32.User32;
 import com.sun.jna.platform.win32.Variant.VARIANT;
 import com.sun.jna.platform.win32.WinDef.HWND;
+import com.sun.jna.platform.win32.WinDef.LPARAM;
+import com.sun.jna.platform.win32.WinDef.LRESULT;
 import com.sun.jna.platform.win32.WinDef.POINT;
 import com.sun.jna.platform.win32.WinDef.RECT;
+import com.sun.jna.platform.win32.WinDef.WPARAM;
+import com.sun.jna.platform.win32.WinNT.HANDLE;
 import com.sun.jna.ptr.IntByReference;
 import com.sun.jna.ptr.PointerByReference;
 import com.sun.jna.win32.StdCallLibrary;
 import com.sun.jna.win32.W32APIOptions;
 import java.awt.Point;
-import java.awt.Rectangle;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
+import java.util.function.IntPredicate;
 
-/** Reads and moves desktop view items through Explorer's IFolderView. */
+/** Reads and eats desktop view items through Explorer's IFolderView and the desktop list view. */
 final class WindowsDesktopIcons {
     static final String AUTO_ARRANGE = "desktopAutoArrange";
     private static final CLSID SHELL_WINDOWS = new CLSID("{9BA05972-F6A8-11CF-A442-00A0C90A8F39}");
@@ -34,13 +40,30 @@ final class WindowsDesktopIcons {
     private static final IID TOP_LEVEL_BROWSER = new IID("{4C96BE40-915C-11CF-99D3-00AA004AE837}");
     private static final IID IID_SHELL_BROWSER = new IID("{000214E2-0000-0000-C000-000000000046}");
     private static final IID IID_FOLDER_VIEW = new IID("{CDE725B0-CCC9-4519-917E-325D72FAB4CE}");
-    private static final IID IID_SHELL_FOLDER_VIEW = new IID("{37A378C0-F82D-11CE-AE65-08002B2E1262}");
     private static final IID IID_FOLDER_VIEW_2 = new IID("{1AF3A467-214F-4298-908E-06B03E0B39F9}");
     private static final int FWF_AUTOARRANGE = 1;
     private static final int SWC_DESKTOP = 8;
     private static final int SWFO_NEEDDISPATCH = 1;
     private static final int SVGIO_ALLVIEW = 2;
     private static final int SVSI_POSITIONITEM = 0x80;
+    // View-only list messages: removing a SysListView32 item hides the icon without touching its file.
+    private static final int LVM_GETITEMCOUNT = 0x1004;
+    private static final int LVM_DELETEITEM = 0x1008;
+    private static final int LVM_GETITEMPOSITION = 0x1010;
+    private static final int TARGET_REMOVED = 1;
+    private static final int SMTO_NORMAL = 0x0000;
+    private static final int MESSAGE_TIMEOUT_MS = 2000;
+    // A full desktop refresh re-enumerates the folder and brings view-hidden icons back.
+    private static final int SHCNE_ASSOCCHANGED = 0x08000000;
+    private static final int SHCNF_IDLIST = 0x0000;
+    private static final int PROCESS_QUERY_INFORMATION = 0x0400;
+    private static final int PROCESS_VM_OPERATION = 0x0008;
+    private static final int PROCESS_VM_READ = 0x0010;
+    private static final int EXPLORER_ACCESS = PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_READ;
+    private static final int MEM_COMMIT = 0x1000;
+    private static final int MEM_RELEASE = 0x8000;
+    private static final int PAGE_READWRITE = 0x04;
+    private static final int POINT_SIZE = 8;
     private static final int CLSCTX_ALL = 23;
     private static final int RPC_E_CHANGED_MODE = 0x80010106;
     private static final int MAX_ICON_DISTANCE = 160;
@@ -54,6 +77,28 @@ final class WindowsDesktopIcons {
         DesktopCoordinates INSTANCE = Native.load("user32", DesktopCoordinates.class, W32APIOptions.DEFAULT_OPTIONS);
         boolean ClientToScreen(HWND window, POINT point);
         HWND WindowFromPoint(POINT.ByValue point);
+    }
+
+    interface ShellNotifications extends StdCallLibrary {
+        ShellNotifications INSTANCE = Native.load("shell32", ShellNotifications.class, W32APIOptions.DEFAULT_OPTIONS);
+        void SHChangeNotify(int eventId, int flags, Pointer item1, Pointer item2);
+    }
+
+    interface ListMessages extends StdCallLibrary {
+        ListMessages INSTANCE = Native.load("user32", ListMessages.class, W32APIOptions.DEFAULT_OPTIONS);
+        LRESULT SendMessageTimeout(HWND window, int message, WPARAM wParam, LPARAM lParam, int flags, int timeout, IntByReference result);
+        int GetWindowThreadProcessId(HWND window, IntByReference processId);
+    }
+
+    /** Cross-process access so the desktop list can receive a pointer to a buffer inside Explorer. */
+    interface CrossProcess extends StdCallLibrary {
+        CrossProcess INSTANCE = Native.load("kernel32", CrossProcess.class, W32APIOptions.DEFAULT_OPTIONS);
+        HANDLE OpenProcess(int access, boolean inherit, int processId);
+        boolean CloseHandle(HANDLE handle);
+        Pointer VirtualAllocEx(HANDLE process, Pointer address, SIZE_T size, int type, int protection);
+        boolean VirtualFreeEx(HANDLE process, Pointer address, SIZE_T size, int type);
+        boolean ReadProcessMemory(HANDLE process, Pointer address, Pointer buffer, SIZE_T size, IntByReference read);
+        boolean IsWow64Process(HANDLE process, IntByReference wow64);
     }
 
     boolean supportsViewRemoval() {
@@ -97,11 +142,16 @@ final class WindowsDesktopIcons {
         String id = record.getJSONObject("identity").getString("pidl");
         if (id == null) return false;
         try (FolderView view = FolderView.open()) {
-            if (view == null) return false;
+            if (Base64.getDecoder().decode(id).length == 0) return false;
             for (Icon icon : view.icons()) if (id.equals(icon.id)) return true;
-            byte[] bytes = Base64.getDecoder().decode(id);
-            return view.changeVisibility(bytes, true) &&
-                view.icons().stream().anyMatch(icon -> id.equals(icon.id));
+            view.refreshDesktop();
+            // The refresh re-enumerates asynchronously; poll briefly for the icon to reappear.
+            long deadline = System.currentTimeMillis() + 5000;
+            while (System.currentTimeMillis() < deadline) {
+                try { Thread.sleep(200); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return false; }
+                for (Icon icon : view.icons()) if (id.equals(icon.id)) return true;
+            }
+            return false;
         } catch (IllegalArgumentException e) { return false; }
     }
 
@@ -132,23 +182,6 @@ final class WindowsDesktopIcons {
             // Explorer can populate icons after the desktop view becomes available.
             return false;
         }
-    }
-
-    private static Point vacantPosition(Icon icon, List<Icon> icons, POINT spacing, RECT client) {
-        Rectangle bounds = new Rectangle(client.left, client.top,
-            client.right - client.left - spacing.x + 1, client.bottom - client.top - spacing.y + 1);
-        for (int offset = 2; offset <= 5; offset++) {
-            Point[] candidates = {
-                new Point(icon.position.x + offset * spacing.x, icon.position.y),
-                new Point(icon.position.x, icon.position.y + offset * spacing.y),
-                new Point(icon.position.x - offset * spacing.x, icon.position.y),
-                new Point(icon.position.x, icon.position.y - offset * spacing.y)
-            };
-            for (Point candidate : candidates) {
-                if (bounds.contains(candidate) && isVacant(candidate, icon, icons, spacing)) return candidate;
-            }
-        }
-        return null;
     }
 
     private static boolean isVacant(Point position, Icon target, List<Icon> icons, POINT spacing) {
@@ -265,22 +298,6 @@ final class WindowsDesktopIcons {
             }
         }
 
-        private boolean enableManualPlacement(RestoreJournal journal) throws IOException {
-            int current = autoArrangeState();
-            if (current == 1) return true;
-            if (current != 0) return false;
-            // If the user has turned auto-arrange back on, respect that choice.
-            for (JSONObject record : journal.pending()) {
-                if (AUTO_ARRANGE.equals(record.getString("kind"))) return false;
-            }
-            JSONObject setting = new JSONObject();
-            setting.put("enabled", true);
-            String id = journal.record(AUTO_ARRANGE, setting, 0, 0);
-            if (setAutoArrange(false)) return true;
-            if (autoArrangeState() == 0) journal.discard(id);
-            return false;
-        }
-
         boolean spacing(POINT spacing) {
             return folder.call(12, spacing) == 0 && spacing.x > 0 && spacing.y > 0;
         }
@@ -309,53 +326,113 @@ final class WindowsDesktopIcons {
                 if ("hiddenIcon".equals(record.getString("kind")) &&
                     icon.id.equals(record.getJSONObject("identity").getString("pidl"))) return false;
             }
+            int index = indexOf(icon);
+            // Confirm the list item really is this icon before anything is mutated.
+            if (index < 0 || !positionsMatch(index, icon)) return false;
             JSONObject identity = new JSONObject();
             identity.put("pidl", icon.id);
             String id = journal.record("hiddenIcon", identity, icon.position.x, icon.position.y);
-            boolean removed = changeVisibility(icon.pidl, false);
-            boolean present = icons().stream().anyMatch(item -> icon.id.equals(item.id));
-            if (present) { journal.discard(id); return false; }
-            return removed;
-        }
-
-        private boolean changeVisibility(byte[] bytes, boolean show) {
-            PointerByReference result = new PointerByReference();
-            if (folder.QueryInterface(new REFIID(IID_SHELL_FOLDER_VIEW), result).intValue() != 0) return false;
-            try (ComObject view = new ComObject(result.getValue()); Memory pidl = new Memory(bytes.length)) {
-                pidl.write(0, bytes, 0, bytes.length);
-                // This legacy Explorer interface is optional; unsupported systems keep the icon unchanged.
-                return view.call(show ? 8 : 10, pidl, new IntByReference()) >= 0;
-            }
-        }
-
-        private boolean supportsViewRemoval() {
-            PointerByReference result = new PointerByReference();
-            if (folder.QueryInterface(new REFIID(IID_SHELL_FOLDER_VIEW), result).intValue() != 0) return false;
-            try (ComObject view = new ComObject(result.getValue())) {
-                return true;
-            }
-        }
-
-        boolean position(Icon icon, Point destination, RestoreJournal journal) throws IOException {
-            if (!canPosition() || !icon.position.equals(readPosition(icon))) return false;
-            for (JSONObject record : journal.pending()) {
-                if ("icon".equals(record.getString("kind")) &&
-                    icon.id.equals(record.getJSONObject("identity").getString("pidl"))) return false;
-            }
-            JSONObject identity = new JSONObject();
-            identity.put("pidl", icon.id);
-            identity.put("movedX", destination.x);
-            identity.put("movedY", destination.y);
-            String id = journal.record("icon", identity, icon.position.x, icon.position.y);
-            setPosition(icon, destination);
-            Point actual = readPosition(icon);
-            if (actual == null) return false;
-            if (actual.equals(icon.position)) {
+            if (!deleteViewItem(index)) {
                 journal.discard(id);
                 return false;
             }
-            if (!actual.equals(destination)) journal.updateDestination(id, actual);
+            List<Icon> remaining = icons();
+            // An empty or unchanged enumeration means the removal could not be verified.
+            if (remaining.isEmpty() || remaining.stream().anyMatch(item -> icon.id.equals(item.id))) {
+                journal.discard(id);
+                return false;
+            }
             return true;
+        }
+
+        /** Real eating needs Explorer to accept a cross-process list probe at our bitness. */
+        private boolean supportsViewRemoval() {
+            if (icons().isEmpty()) return false;
+            return remotePosition(0) != null;
+        }
+
+        private int indexOf(Icon icon) {
+            IntByReference count = new IntByReference();
+            if (folder.call(7, SVGIO_ALLVIEW, count) != 0) return -1;
+            PointerByReference item = new PointerByReference();
+            for (int index = 0; index < count.getValue(); index++) {
+                // IFolderView::Item allocates the relative PIDL with the COM allocator.
+                if (folder.call(6, index, item) != 0) continue;
+                Pointer pidl = item.getValue();
+                try {
+                    if (samePidl(pidl, icon.pidl)) return index;
+                } finally {
+                    Ole32.INSTANCE.CoTaskMemFree(pidl);
+                }
+            }
+            return -1;
+        }
+
+        private static boolean samePidl(Pointer pidl, byte[] expected) {
+            int size = ShellItems.INSTANCE.ILGetSize(pidl);
+            return size == expected.length && Arrays.equals(pidl.getByteArray(0, size), expected);
+        }
+
+        private HANDLE openExplorerList() {
+            IntByReference processId = new IntByReference();
+            ListMessages.INSTANCE.GetWindowThreadProcessId(list, processId);
+            HANDLE explorer = CrossProcess.INSTANCE.OpenProcess(EXPLORER_ACCESS, false, processId.getValue());
+            if (explorer == null) return null;
+            if (!bitnessMatches(explorer)) {
+                CrossProcess.INSTANCE.CloseHandle(explorer);
+                return null;
+            }
+            return explorer;
+        }
+
+        // A pointer-sized LPARAM only travels between processes of the same bitness.
+        private static boolean bitnessMatches(HANDLE process) {
+            IntByReference wow64 = new IntByReference();
+            return CrossProcess.INSTANCE.IsWow64Process(process, wow64) && (wow64.getValue() == 0) == (Native.POINTER_SIZE == 8);
+        }
+
+        private boolean sendListMessage(int message, WPARAM wParam, LPARAM lParam, IntPredicate outcome) {
+            IntByReference result = new IntByReference();
+            LRESULT sent = ListMessages.INSTANCE.SendMessageTimeout(list, message, wParam, lParam, SMTO_NORMAL, MESSAGE_TIMEOUT_MS, result);
+            return sent.longValue() != 0 && outcome.test(result.getValue());
+        }
+
+        /** Reads a list item position inside Explorer and returns it, or null when any step fails. */
+        private POINT remotePosition(int index) {
+            HANDLE explorer = openExplorerList();
+            if (explorer == null) return null;
+            try {
+                Pointer remote = CrossProcess.INSTANCE.VirtualAllocEx(explorer, null, new SIZE_T(POINT_SIZE), MEM_COMMIT, PAGE_READWRITE);
+                if (remote == null) return null;
+                try {
+                    Memory position = new Memory(POINT_SIZE);
+                    // The list handler returns TRUE on success; a failed send leaves the buffer at zero.
+                    if (!sendListMessage(LVM_GETITEMPOSITION, new WPARAM(index), new LPARAM(Pointer.nativeValue(remote)), value -> value != 0))
+                        return null;
+                    if (!CrossProcess.INSTANCE.ReadProcessMemory(explorer, remote, position, new SIZE_T(POINT_SIZE), new IntByReference()))
+                        return null;
+                    return new POINT(position.getInt(0), position.getInt(4));
+                } finally {
+                    CrossProcess.INSTANCE.VirtualFreeEx(explorer, remote, new SIZE_T(0), MEM_RELEASE);
+                }
+            } finally {
+                CrossProcess.INSTANCE.CloseHandle(explorer);
+            }
+        }
+
+        private boolean positionsMatch(int index, Icon icon) {
+            POINT position = remotePosition(index);
+            return position != null && position.x == icon.position.x && position.y == icon.position.y;
+        }
+
+        // LVM_DELETEITEM takes the item index directly; only the position probe needs remote memory.
+        private boolean deleteViewItem(int index) {
+            return sendListMessage(LVM_DELETEITEM, new WPARAM(index), new LPARAM(0), value -> value == TARGET_REMOVED);
+        }
+
+        /** A full desktop refresh makes Explorer re-enumerate the folder and view-hidden icons reappear. */
+        void refreshDesktop() {
+            ShellNotifications.INSTANCE.SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, null, null);
         }
 
         private Point readPosition(Icon icon) {
